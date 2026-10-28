@@ -41,7 +41,7 @@ yarn-error.log*
 .env.test.local
 .env.production.local
 **/.env*
-
+nire-dash-app.env
 
 # expo / react native
 **/.expo/

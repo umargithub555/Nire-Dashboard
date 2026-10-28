@@ -146,7 +146,12 @@ export default function EmployeesPage() {
 
       {/* ── Desktop Table ── */}
       <div className="hidden lg:block bg-white border border-zinc-200 rounded-xl overflow-hidden shadow-sm">
-        <table className="w-full text-sm">
+        <div
+          className="overflow-x-auto"
+          tabIndex={0}
+          aria-label="Employees table. Scroll horizontally to view all columns and actions."
+        >
+        <table className="w-full min-w-[1300px] text-sm">
           <thead>
             <tr className="border-b border-zinc-150 bg-zinc-50/50">
               <th className="text-left px-6 py-3.5 text-xs font-semibold text-zinc-500 uppercase tracking-wider">Name</th>
@@ -217,6 +222,7 @@ export default function EmployeesPage() {
             ))}
           </tbody>
         </table>
+        </div>
       </div>
 
       {/* ── Mobile card list (hidden on desktop) ── */}
