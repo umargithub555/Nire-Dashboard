@@ -10,12 +10,12 @@ import {
   Building2, 
   Search, 
   Map, 
-  CheckCircle2, 
-  Compass,
   Briefcase,
-  Users
+  Download
 } from 'lucide-react'
+import toast from 'react-hot-toast'
 import { Branch, Employee, Visit } from '@/types'
+import { generateMonthlyVisitsPdf } from '@/lib/pdf-export'
 
 const MapModal = dynamic(() => import('@/components/ui/MapModal'), {
   ssr: false,
@@ -47,7 +47,7 @@ export default function VisitsPage() {
   const [branches, setBranches] = useState<Branch[]>([])
   const [employees, setEmployees] = useState<Employee[]>([])
   const [visits, setVisits] = useState<VisitRecord[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loadedQueryString, setLoadedQueryString] = useState<string | null>(null)
   const [selectedRecord, setSelectedRecord] = useState<VisitRecord | null>(null)
 
   // Load initial branches and employees
@@ -69,39 +69,47 @@ export default function VisitsPage() {
     return employees.filter(e => e.branch_id === branchFilter)
   }, [employees, branchFilter])
 
-  // Reset employee filter if selected employee doesn't belong to selected branch
-  useEffect(() => {
-    if (employeeFilter && branchFilter) {
-      const match = employees.find(e => e.id === employeeFilter && e.branch_id === branchFilter)
+  // Handle branch change and clear employee if they don't belong to the newly chosen branch
+  function handleBranchChange(nextBranchId: string) {
+    setBranchFilter(nextBranchId)
+    if (employeeFilter && nextBranchId) {
+      const match = employees.find(e => e.id === employeeFilter && e.branch_id === nextBranchId)
       if (!match) setEmployeeFilter('')
     }
-  }, [branchFilter, employeeFilter, employees])
+  }
 
-  // Fetch visits whenever filters change
-  useEffect(() => {
-    setLoading(true)
+  const requestQueryString = useMemo(() => {
     const params = new URLSearchParams()
-    
     if (viewMode === 'daily' && date) {
       params.set('date', date)
     } else if (viewMode === 'monthly' && month) {
       params.set('month', month)
     }
-
     if (branchFilter) params.set('branch_id', branchFilter)
     if (employeeFilter) params.set('employee_id', employeeFilter)
+    return params.toString()
+  }, [viewMode, date, month, branchFilter, employeeFilter])
 
-    fetch(`/api/visits?${params}`)
+  const loading = loadedQueryString !== requestQueryString
+
+  // Fetch visits whenever filters change
+  useEffect(() => {
+    const controller = new AbortController()
+
+    fetch(`/api/visits?${requestQueryString}`, { signal: controller.signal })
       .then(r => r.json())
       .then(data => {
         setVisits(Array.isArray(data) ? data : [])
-        setLoading(false)
+        setLoadedQueryString(requestQueryString)
       })
-      .catch(() => {
+      .catch((err) => {
+        if (err?.name === 'AbortError') return
         setVisits([])
-        setLoading(false)
+        setLoadedQueryString(requestQueryString)
       })
-  }, [viewMode, date, month, branchFilter, employeeFilter])
+
+    return () => controller.abort()
+  }, [requestQueryString])
 
   // Client-side text search filter
   const filteredVisits = useMemo(() => {
@@ -116,19 +124,44 @@ export default function VisitsPage() {
     )
   }, [visits, searchQuery])
 
-  // Metrics summary
-  const summary = useMemo(() => {
-    const total = filteredVisits.length
-    const uniqueEmployees = new Set(filteredVisits.map(v => v.employee_id)).size
-    const uniquePlaces = new Set(filteredVisits.map(v => (v.place_name || v.address || '').trim()).filter(Boolean)).size
-    return { total, uniqueEmployees, uniquePlaces }
-  }, [filteredVisits])
+  // Selected branch & employee metadata
+  const selectedBranchObj = useMemo(() => {
+    if (!branchFilter) return null
+    return branches.find(b => b.id === branchFilter) || null
+  }, [branchFilter, branches])
 
-  // Selected employee metadata if single employee selected
   const selectedEmployeeObj = useMemo(() => {
     if (!employeeFilter) return null
     return employees.find(e => e.id === employeeFilter) || null
   }, [employeeFilter, employees])
+
+  const formattedMonth = useMemo(() => {
+    const [year, m] = month.split('-').map(Number)
+    if (!isNaN(year) && !isNaN(m)) {
+      return format(new Date(year, m - 1, 1), 'MMMM yyyy')
+    }
+    return month
+  }, [month])
+
+  function handleDownloadMonthlyPdf() {
+    if (loading) return
+    if (filteredVisits.length === 0) {
+      toast.error('No visits match the selected filters to export.')
+      return
+    }
+
+    generateMonthlyVisitsPdf({
+      monthStr: month,
+      branchName: selectedBranchObj ? selectedBranchObj.name : 'All Branches',
+      employeeName: selectedEmployeeObj ? selectedEmployeeObj.full_name : 'All Employees',
+      searchQuery,
+      visits: filteredVisits,
+    })
+
+    toast.success(
+      `Downloaded monthly PDF (${filteredVisits.length} ${filteredVisits.length === 1 ? 'visit' : 'visits'})`
+    )
+  }
 
   return (
     <div className="space-y-5 lg:space-y-6">
@@ -237,7 +270,7 @@ export default function VisitsPage() {
             </label>
             <select
               value={branchFilter}
-              onChange={(e) => setBranchFilter(e.target.value)}
+              onChange={(e) => handleBranchChange(e.target.value)}
               className="w-full px-3 py-2 border border-zinc-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500 bg-white text-zinc-800 transition-all cursor-pointer shadow-xs"
             >
               <option value="">All branches</option>
@@ -286,18 +319,40 @@ export default function VisitsPage() {
           </div>
         </div>
 
-        {/* Selected Employee Month Indicator Banner */}
-        {selectedEmployeeObj && viewMode === 'monthly' && (
-          <div className="mt-2 pt-3 border-t border-zinc-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-blue-50/60 p-2.5 rounded-lg border border-blue-100">
-            <div className="flex items-center gap-2 font-medium text-blue-900">
-              <User size={14} className="text-blue-600" />
+        {/* Monthly History Summary & PDF Download Bar */}
+        {viewMode === 'monthly' && (
+          <div className="mt-2 pt-3 border-t border-zinc-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs bg-blue-50/60 p-3 rounded-lg border border-blue-100">
+            <div className="flex flex-wrap items-center gap-2 font-medium text-blue-900">
+              <User size={14} className="text-blue-600 shrink-0" />
               <span>
-                Showing complete monthly log for <strong className="font-semibold">{selectedEmployeeObj.full_name}</strong> in {format(new Date(`${month}-01`), 'MMMM yyyy')}
+                Showing monthly history for{' '}
+                <strong className="font-semibold">
+                  {selectedEmployeeObj
+                    ? selectedEmployeeObj.full_name
+                    : selectedBranchObj
+                    ? selectedBranchObj.name
+                    : 'All Staff'}
+                </strong>
+                {selectedEmployeeObj && selectedBranchObj ? ` (${selectedBranchObj.name})` : ''} in{' '}
+                <strong className="font-semibold">{formattedMonth}</strong>
+                {searchQuery.trim() ? ` matching "${searchQuery.trim()}"` : ''}
+              </span>
+              <span className="font-semibold text-blue-700 bg-blue-100 px-2 py-0.5 rounded-full">
+                {loading
+                  ? 'Loading...'
+                  : `${filteredVisits.length} ${filteredVisits.length === 1 ? 'Visit' : 'Visits'}`}
               </span>
             </div>
-            <span className="font-semibold text-blue-700 bg-blue-100 px-2 py-0.5 rounded-full self-start sm:self-auto">
-              {filteredVisits.length} {filteredVisits.length === 1 ? 'Visit' : 'Visits'} Recorded
-            </span>
+
+            <button
+              type="button"
+              onClick={handleDownloadMonthlyPdf}
+              disabled={loading || filteredVisits.length === 0}
+              className="flex items-center justify-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-zinc-200 disabled:text-zinc-400 disabled:cursor-not-allowed active:scale-95 text-white text-xs sm:text-sm font-semibold rounded-lg transition-all shadow-sm shrink-0 w-full sm:w-auto cursor-pointer"
+            >
+              <Download size={15} />
+              Download Monthly PDF
+            </button>
           </div>
         )}
       </div>
