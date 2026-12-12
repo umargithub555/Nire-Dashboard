@@ -22,6 +22,7 @@ interface MediaVariant {
   type: 'video' | 'image';
   isHd?: boolean;
   sizeBytes?: number;
+  headers?: Record<string, string>;
   filename: string;
 }
 
@@ -32,6 +33,7 @@ interface MediaItem {
   thumbnail?: string;
   quality: string;
   filename: string;
+  headers?: Record<string, string>;
   variants?: MediaVariant[];
 }
 
@@ -73,8 +75,9 @@ function detectPlatform(url: string): 'instagram' | 'facebook' | 'tiktok' | 'unk
 
 function unescapeJsonUrl(raw: string): string {
   return raw
-    .replace(/\\u0026/g, '&')
-    .replace(/\\u002F/gi, '/')
+    .replace(/\\\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\\\\//g, '/')
     .replace(/\\\//g, '/')
     .replace(/&amp;/g, '&')
     .trim();
@@ -187,11 +190,15 @@ function extractIgShortcode(url: string): string | null {
 async function resolveInstagram(url: string) {
   let targetUrl = url;
   if (!extractIgShortcode(targetUrl)) {
-    const redir = await fetch(targetUrl, {
-      redirect: 'follow',
-      headers: { 'User-Agent': MOBILE_UA },
-    });
-    if (redir.url) targetUrl = redir.url;
+    try {
+      const redir = await fetch(targetUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': MOBILE_UA },
+      });
+      if (redir.url) targetUrl = redir.url;
+    } catch {
+      // keep original url
+    }
   }
 
   const shortcode = extractIgShortcode(targetUrl);
@@ -222,7 +229,7 @@ async function resolveInstagram(url: string) {
       });
 
       if (gqlRes.ok) {
-        const gqlJson = await gqlRes.json();
+        const gqlJson = await gqlRes.json().catch(() => null);
         const media = gqlJson?.data?.xdt_shortcode_media;
         if (media) {
           author = media.owner?.username ? `@${media.owner.username}` : undefined;
@@ -239,16 +246,17 @@ async function resolveInstagram(url: string) {
                 items.push({
                   id: `ig_sc_${idx}`,
                   type: 'video',
-                  url: node.video_url,
+                  url: unescapeJsonUrl(node.video_url),
                   thumbnail: node.display_url || thumbnail,
                   quality: 'HD',
                   filename: sanitizeFilename(`instagram_${idx + 1}_${title}`, 'mp4'),
+                  headers: { Referer: 'https://www.instagram.com/' },
                 });
               } else if (node.display_url) {
                 items.push({
                   id: `ig_sc_${idx}`,
                   type: 'image',
-                  url: node.display_url,
+                  url: unescapeJsonUrl(node.display_url),
                   thumbnail: node.display_url,
                   quality: 'Original',
                   filename: sanitizeFilename(`instagram_${idx + 1}_${title}`, 'jpg'),
@@ -259,16 +267,17 @@ async function resolveInstagram(url: string) {
             items.push({
               id: 'ig_vid_0',
               type: 'video',
-              url: media.video_url,
+              url: unescapeJsonUrl(media.video_url),
               thumbnail,
               quality: 'HD',
               filename: sanitizeFilename(`instagram_${title}`, 'mp4'),
+              headers: { Referer: 'https://www.instagram.com/' },
             });
           } else if (media.display_url) {
             items.push({
               id: 'ig_img_0',
               type: 'image',
-              url: media.display_url,
+              url: unescapeJsonUrl(media.display_url),
               thumbnail: media.display_url,
               quality: 'Original',
               filename: sanitizeFilename(`instagram_${title}`, 'jpg'),
@@ -282,50 +291,55 @@ async function resolveInstagram(url: string) {
   }
 
   if (items.length === 0 && shortcode) {
-    const embedRes = await fetch(
-      `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
-      {
-        headers: {
-          'User-Agent': DESKTOP_UA,
-          Accept: 'text/html,application/xhtml+xml',
-          'Accept-Language': 'en-US,en;q=0.9',
-        },
-      }
-    );
-    if (embedRes.ok) {
-      const html = await embedRes.text();
-      const videoMatch = html.match(/"video_url":"([^"]+)"/);
-      const displayMatch = html.match(/"display_url":"([^"]+)"/);
-      const imgTagMatch = html.match(
-        /<img[^>]+class="EmbeddedMediaImage"[^>]+src="([^"]+)"/i
+    try {
+      const embedRes = await fetch(
+        `https://www.instagram.com/p/${shortcode}/embed/captioned/`,
+        {
+          headers: {
+            'User-Agent': DESKTOP_UA,
+            Accept: 'text/html,application/xhtml+xml',
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+        }
       );
-      const userMatch = html.match(/"username":"([^"]+)"/);
-      if (userMatch && !author) author = `@${userMatch[1]}`;
-
-      if (videoMatch) {
-        thumbnail = displayMatch ? unescapeJsonUrl(displayMatch[1]) : undefined;
-        items.push({
-          id: 'ig_embed_vid',
-          type: 'video',
-          url: unescapeJsonUrl(videoMatch[1]),
-          thumbnail,
-          quality: 'HD',
-          filename: sanitizeFilename(`instagram_${shortcode}`, 'mp4'),
-        });
-      } else if (displayMatch || imgTagMatch) {
-        const imgUrl = decodeHtmlEntities(
-          unescapeJsonUrl((displayMatch || imgTagMatch)![1])
+      if (embedRes.ok) {
+        const html = await embedRes.text();
+        const videoMatch = html.match(/"video_url":"([^"]+)"/);
+        const displayMatch = html.match(/"display_url":"([^"]+)"/);
+        const imgTagMatch = html.match(
+          /<img[^>]+class="EmbeddedMediaImage"[^>]+src="([^"]+)"/i
         );
-        thumbnail = imgUrl;
-        items.push({
-          id: 'ig_embed_img',
-          type: 'image',
-          url: imgUrl,
-          thumbnail: imgUrl,
-          quality: 'Original',
-          filename: sanitizeFilename(`instagram_${shortcode}`, 'jpg'),
-        });
+        const userMatch = html.match(/"username":"([^"]+)"/);
+        if (userMatch && !author) author = `@${userMatch[1]}`;
+
+        if (videoMatch) {
+          thumbnail = displayMatch ? unescapeJsonUrl(displayMatch[1]) : undefined;
+          items.push({
+            id: 'ig_embed_vid',
+            type: 'video',
+            url: unescapeJsonUrl(videoMatch[1]),
+            thumbnail,
+            quality: 'HD',
+            filename: sanitizeFilename(`instagram_${shortcode}`, 'mp4'),
+            headers: { Referer: 'https://www.instagram.com/' },
+          });
+        } else if (displayMatch || imgTagMatch) {
+          const imgUrl = decodeHtmlEntities(
+            unescapeJsonUrl((displayMatch || imgTagMatch)![1])
+          );
+          thumbnail = imgUrl;
+          items.push({
+            id: 'ig_embed_img',
+            type: 'image',
+            url: imgUrl,
+            thumbnail: imgUrl,
+            quality: 'Original',
+            filename: sanitizeFilename(`instagram_${shortcode}`, 'jpg'),
+          });
+        }
       }
+    } catch {
+      // Fall through
     }
   }
 
@@ -364,23 +378,39 @@ async function resolveFacebook(url: string) {
     /"browser_native_hd_url":"(https:[^"]+)"/,
     /"playable_url_quality_hd":"(https:[^"]+)"/,
     /"hd_src":"(https:[^"]+)"/,
+    /"hd_src_no_ratelimit":"(https:[^"]+)"/,
+    /"progressive_url":"(https:[^"]+)"[^}]*"metadata":\{"quality":"HD"/,
   ];
   const sdPatterns = [
     /"browser_native_sd_url":"(https:[^"]+)"/,
     /"playable_url":"(https:[^"]+)"/,
     /"sd_src":"(https:[^"]+)"/,
+    /"sd_src_no_ratelimit":"(https:[^"]+)"/,
+    /"progressive_url":"(https:[^"]+)"/,
   ];
 
   let hdUrl: string | null = null;
   let sdUrl: string | null = null;
   for (const rx of hdPatterns) {
     const m = html.match(rx);
-    if (m?.[1]) { hdUrl = unescapeJsonUrl(m[1]); break; }
+    if (m?.[1]) {
+      const candidate = unescapeJsonUrl(m[1]);
+      if (candidate.startsWith('http')) { hdUrl = candidate; break; }
+    }
   }
   for (const rx of sdPatterns) {
     const m = html.match(rx);
-    if (m?.[1]) { sdUrl = unescapeJsonUrl(m[1]); break; }
+    if (m?.[1]) {
+      const candidate = unescapeJsonUrl(m[1]);
+      if (candidate.startsWith('http')) { sdUrl = candidate; break; }
+    }
   }
+
+  const fbHeaders = {
+    'User-Agent': DESKTOP_UA,
+    Referer: 'https://www.facebook.com/',
+    Accept: '*/*',
+  };
 
   const variants: MediaVariant[] = [];
   if (hdUrl) {
@@ -391,6 +421,7 @@ async function resolveFacebook(url: string) {
       url: hdUrl,
       type: 'video',
       isHd: true,
+      headers: fbHeaders,
       filename: sanitizeFilename(`facebook_hd_${title}`, 'mp4'),
     });
   }
@@ -402,6 +433,7 @@ async function resolveFacebook(url: string) {
       url: sdUrl,
       type: 'video',
       isHd: false,
+      headers: fbHeaders,
       filename: sanitizeFilename(`facebook_sd_${title}`, 'mp4'),
     });
   }
@@ -418,6 +450,7 @@ async function resolveFacebook(url: string) {
           url: variants[0].url,
           thumbnail,
           quality: variants[0].quality,
+          headers: fbHeaders,
           filename: variants[0].filename,
           variants: variants.length > 1 ? variants : undefined,
         },
@@ -451,6 +484,14 @@ async function resolveFacebook(url: string) {
   throw new Error('Could not extract Facebook media (ensure post is public).');
 }
 
+async function resolveUrl(url: string) {
+  const platform = detectPlatform(url);
+  if (platform === 'tiktok') return resolveTikTok(url);
+  if (platform === 'instagram') return resolveInstagram(url);
+  if (platform === 'facebook') return resolveFacebook(url);
+  throw new Error('Unsupported URL. Supported: Instagram, Facebook, TikTok.');
+}
+
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: CORS_HEADERS });
 }
@@ -459,8 +500,20 @@ export async function GET(req: NextRequest) {
   if (!isAuthorized(req)) {
     return NextResponse.json({ error: 'Invalid API key' }, { status: 401, headers: CORS_HEADERS });
   }
+
+  const url = req.nextUrl.searchParams.get('url')?.trim() || '';
+  if (url) {
+    try {
+      const result = await resolveUrl(url);
+      return NextResponse.json(result, { status: 200, headers: CORS_HEADERS });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : 'Failed to resolve media URL';
+      return NextResponse.json({ error: message }, { status: 422, headers: CORS_HEADERS });
+    }
+  }
+
   return NextResponse.json(
-    { ok: true, service: 'sm-downloader-resolver', version: '1.0.0' },
+    { ok: true, service: 'sm-downloader-resolver', version: '1.0.1' },
     { status: 200, headers: CORS_HEADERS }
   );
 }
@@ -477,13 +530,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Missing "url" field' }, { status: 400, headers: CORS_HEADERS });
     }
 
-    const platform = detectPlatform(url);
-    let result;
-    if (platform === 'tiktok') result = await resolveTikTok(url);
-    else if (platform === 'instagram') result = await resolveInstagram(url);
-    else if (platform === 'facebook') result = await resolveFacebook(url);
-    else throw new Error('Unsupported URL. Supported: Instagram, Facebook, TikTok.');
-
+    const result = await resolveUrl(url);
     return NextResponse.json(result, { status: 200, headers: CORS_HEADERS });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to resolve media URL';
