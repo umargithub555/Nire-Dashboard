@@ -43,7 +43,7 @@ function isAuthorized(req: NextRequest): boolean {
   return req.headers.get('x-api-key') === expectedKey;
 }
 
-function detectPlatform(url: string): 'instagram' | 'facebook' | 'tiktok' | 'unknown' {
+function detectPlatform(url: string): 'instagram' | 'facebook' | 'tiktok' | 'x' | 'unknown' {
   try {
     const parsed = new URL(url.startsWith('http') ? url : `https://${url}`);
     const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
@@ -66,6 +66,18 @@ function detectPlatform(url: string): 'instagram' | 'facebook' | 'tiktok' | 'unk
       host === 'vt.tiktok.com'
     ) {
       return 'tiktok';
+    }
+    if (
+      host === 'x.com' ||
+      host.endsWith('.x.com') ||
+      host === 'twitter.com' ||
+      host.endsWith('.twitter.com') ||
+      host === 'fxtwitter.com' ||
+      host === 'vxtwitter.com' ||
+      host === 'fixupx.com' ||
+      host === 't.co'
+    ) {
+      return 'x';
     }
     return 'unknown';
   } catch {
@@ -197,7 +209,7 @@ async function resolveInstagram(url: string) {
       });
       if (redir.url) targetUrl = redir.url;
     } catch {
-      // keep original url
+      // keep original
     }
   }
 
@@ -484,12 +496,175 @@ async function resolveFacebook(url: string) {
   throw new Error('Could not extract Facebook media (ensure post is public).');
 }
 
+function extractTweetId(url: string): string | null {
+  const match = url.match(/(?:status|statuses)\/(\d+)/i);
+  return match ? match[1] : null;
+}
+
+async function resolveX(url: string) {
+  let targetUrl = url;
+  if (!extractTweetId(targetUrl)) {
+    try {
+      const redir = await fetch(targetUrl, {
+        redirect: 'follow',
+        headers: { 'User-Agent': DESKTOP_UA },
+      });
+      if (redir.url) targetUrl = redir.url;
+    } catch {
+      // keep original
+    }
+  }
+
+  const tweetId = extractTweetId(targetUrl);
+  if (!tweetId) {
+    throw new Error('Invalid X (Twitter) link. Paste a direct post/status URL.');
+  }
+
+  // Strategy 1: FxTwitter API
+  try {
+    const fxRes = await fetch(`https://api.fxtwitter.com/status/${tweetId}`, {
+      headers: { 'User-Agent': 'SMDownloader/1.0', Accept: 'application/json' },
+    });
+    if (fxRes.ok) {
+      const fxJson = await fxRes.json().catch(() => null);
+      const tweet = fxJson?.tweet;
+      const mediaAll = tweet?.media?.all;
+      if (tweet && Array.isArray(mediaAll) && mediaAll.length > 0) {
+        const title =
+          String(tweet.text || 'X Post')
+            .replace(/https?:\/\/t\.co\/\S+/gi, '')
+            .trim()
+            .slice(0, 90) || 'X Post';
+        const author = tweet.author?.screen_name
+          ? `@${tweet.author.screen_name}`
+          : tweet.author?.name;
+
+        const items: MediaItem[] = [];
+        mediaAll.forEach((m: any, idx: number) => {
+          if (m.type === 'video' || m.type === 'gif') {
+            const mp4Variants: MediaVariant[] = Array.isArray(m.variants)
+              ? m.variants
+                  .filter(
+                    (v: any) =>
+                      v?.url &&
+                      (v.content_type === 'video/mp4' || /\.mp4(\?|$)/i.test(v.url))
+                  )
+                  .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))
+                  .map((v: any, vIdx: number) => {
+                    const resMatch = String(v.url).match(/\/(\d+x\d+)\//);
+                    const quality = vIdx === 0 ? 'HD' : resMatch ? resMatch[1] : 'SD';
+                    return {
+                      id: `x_v_${idx}_${vIdx}`,
+                      quality,
+                      label: resMatch
+                        ? `${vIdx === 0 ? 'HD' : 'SD'} (${resMatch[1]})`
+                        : vIdx === 0
+                        ? 'Best HD Video'
+                        : 'Standard Video',
+                      url: v.url,
+                      type: 'video' as const,
+                      isHd: vIdx === 0,
+                      filename: sanitizeFilename(`x_${idx + 1}_${title}`, 'mp4'),
+                    };
+                  })
+              : [];
+
+            const primaryUrl = mp4Variants[0]?.url || m.url;
+            if (primaryUrl) {
+              items.push({
+                id: `x_media_${idx}`,
+                type: 'video',
+                url: primaryUrl,
+                thumbnail: m.thumbnail_url,
+                quality: m.type === 'gif' ? 'GIF' : 'HD',
+                filename: sanitizeFilename(`x_${idx + 1}_${title}`, 'mp4'),
+                variants: mp4Variants.length > 1 ? mp4Variants : undefined,
+              });
+            }
+          } else if (m.type === 'photo' && m.url) {
+            items.push({
+              id: `x_media_${idx}`,
+              type: 'image',
+              url: m.url,
+              thumbnail: m.url,
+              quality: 'Original',
+              filename: sanitizeFilename(`x_${idx + 1}_${title}`, 'jpg'),
+            });
+          }
+        });
+
+        if (items.length > 0) {
+          return {
+            platform: 'x',
+            title,
+            author,
+            thumbnail: items[0].thumbnail,
+            duration:
+              typeof mediaAll[0]?.duration === 'number'
+                ? Math.round(mediaAll[0].duration)
+                : undefined,
+            items,
+          };
+        }
+      }
+    }
+  } catch {
+    // Fall through to VxTwitter
+  }
+
+  // Strategy 2: VxTwitter API fallback
+  const vxRes = await fetch(`https://api.vxtwitter.com/Twitter/status/${tweetId}`, {
+    headers: { 'User-Agent': 'SMDownloader/1.0', Accept: 'application/json' },
+  });
+  if (vxRes.ok) {
+    const vxJson = await vxRes.json().catch(() => null);
+    const mediaExt = vxJson?.media_extended;
+    if (Array.isArray(mediaExt) && mediaExt.length > 0) {
+      const title =
+        String(vxJson.text || 'X Post')
+          .replace(/https?:\/\/t\.co\/\S+/gi, '')
+          .trim()
+          .slice(0, 90) || 'X Post';
+      const author = vxJson.user_screen_name ? `@${vxJson.user_screen_name}` : undefined;
+      const items: MediaItem[] = mediaExt
+        .filter((m: any) => m?.url)
+        .map((m: any, idx: number) => {
+          const isVideo = m.type === 'video' || m.type === 'gif';
+          return {
+            id: `x_vx_${idx}`,
+            type: isVideo ? 'video' : 'image',
+            url: m.url,
+            thumbnail: m.thumbnail_url || m.url,
+            quality: m.type === 'gif' ? 'GIF' : isVideo ? 'HD' : 'Original',
+            filename: sanitizeFilename(`x_${idx + 1}_${title}`, isVideo ? 'mp4' : 'jpg'),
+          };
+        });
+      if (items.length > 0) {
+        return {
+          platform: 'x',
+          title,
+          author,
+          thumbnail: items[0].thumbnail,
+          duration:
+            typeof mediaExt[0]?.duration_millis === 'number'
+              ? Math.round(mediaExt[0].duration_millis / 1000)
+              : undefined,
+          items,
+        };
+      }
+    }
+  }
+
+  throw new Error('Could not extract X media (ensure post is public and contains media).');
+}
+
 async function resolveUrl(url: string) {
   const platform = detectPlatform(url);
   if (platform === 'tiktok') return resolveTikTok(url);
   if (platform === 'instagram') return resolveInstagram(url);
   if (platform === 'facebook') return resolveFacebook(url);
-  throw new Error('Unsupported URL. Supported: Instagram, Facebook, TikTok.');
+  if (platform === 'x') return resolveX(url);
+  throw new Error('Unsupported URL. Supported: Instagram, Facebook, TikTok, X.');
 }
 
 export async function OPTIONS() {
@@ -513,7 +688,7 @@ export async function GET(req: NextRequest) {
   }
 
   return NextResponse.json(
-    { ok: true, service: 'sm-downloader-resolver', version: '1.0.1' },
+    { ok: true, service: 'sm-downloader-resolver', version: '1.1.0' },
     { status: 200, headers: CORS_HEADERS }
   );
 }
